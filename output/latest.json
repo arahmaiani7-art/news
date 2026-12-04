@@ -1,6 +1,6 @@
 {
   "date": "2026-12-04",
-  "generated_at_utc": "2026-12-04T01:56:01+00:00",
+  "generated_at_utc": "2026-12-04T02:21:54+00:00",
   "width": 375,
   "height": 1182,
   "scale": 3,
@@ -12,7 +12,7 @@
   "weekday_en": "FRIDAY",
   "solar_year": "2026年",
   "solar_date": "12月4日",
-  "source": "https://60s-api.viki.moe/v2/60s",
+  "source": "https://raw.githubusercontent.com/vikiboss/60s-static-host/main/static/60s/2026-12-04.json",
   "source_link": "https://mp.weixin.qq.com/s?src=11&timestamp=1796333403&ver=7127&signature=8IiS0cYDLmDeMRzsuZWQNybgThi8EtD1TY8H3Fq2fsYSbMou2qOu6pjiAvFK0JpOTjGfutalSOouht75D-faffZ6x8uvHKQs4K5HEKTwCwGAm7cln8eKAZ3sskeGxx55&new=1",
   "header_motto": "每一点进步都算数，哪怕没人看见。",
   "tip": "时光默默沉淀所有付出，那些默默坚持的日子，终会开出惊喜的花",

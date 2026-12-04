@@ -108,13 +108,123 @@ class TestFetchFallback(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", fake_urlopen):
             data = news.fetch_daily(self.target)
 
-        self.assertEqual(data["source"], news.URLS[1])
+        expected = news.SOURCES[1].url.format(date=self.target.isoformat())
+        self.assertEqual(data["source"], expected)
         self.assertEqual(len(data["news"]), 15)
 
     def test_all_sources_failing_raises(self):
         with mock.patch("urllib.request.urlopen", side_effect=OSError("全挂")):
             with self.assertRaises(news.NewsError):
                 news.fetch_daily(self.target)
+
+    def test_static_source_without_code_wrapper_is_accepted(self):
+        """静态数据仓库的文件就是裸 data，没有 code/message 外壳，必须能用。
+
+        2026-12-04 事故后把静态仓库提到首选，若校验仍硬性要求 code==200，
+        首选项会 100% 失败——这条测试守住这个兼容点。
+        """
+        bare = _payload()["data"]
+        self.assertNotIn("code", bare)
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResponse(bare)):
+            data = news.fetch_daily(self.target)
+
+        self.assertEqual(data["date"], self.target.isoformat())
+        self.assertEqual(len(data["news"]), 15)
+
+    def test_static_source_url_gets_date_substituted(self):
+        """静态源 URL 必须代入目标日期，否则会一直读同一个不存在的路径。"""
+        seen = []
+
+        def fake_urlopen(request, timeout=0):
+            seen.append(request.full_url)
+            return _FakeResponse(_payload())
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            news.fetch_daily(self.target)
+
+        self.assertIn(self.target.isoformat(), seen[0])
+        self.assertNotIn("{date}", seen[0])
+
+    def test_cloudflare_1015_with_http_200_triggers_failover(self):
+        """限流时 HTTP 仍是 200，正文是 error code: 1015——必须换源，不能当成功。"""
+
+        class _BlockedResponse:
+            def __init__(self, body: str):
+                self._buf = io.BytesIO(body.encode())
+
+            def read(self, *args):
+                return self._buf.read(*args)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        calls = []
+
+        def fake_urlopen(request, timeout=0):
+            calls.append(request.full_url)
+            if len(calls) == 1:
+                return _BlockedResponse("error code: 1015")
+            return _FakeResponse(_payload())
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            data = news.fetch_daily(self.target)
+
+        self.assertEqual(len(calls), 2, "被限流后应继续尝试下一个源")
+        self.assertEqual(len(data["news"]), 15)
+
+    def test_cloudflare_1015_reported_as_rate_limited(self):
+        """全部被限流时，错误信息要指出是限流，便于排障时一眼定位。"""
+
+        class _BlockedResponse:
+            def read(self, *args):
+                return b"error code: 1015"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=_BlockedResponse()):
+            with self.assertRaises(news.NewsError) as ctx:
+                news.fetch_daily(self.target)
+
+        self.assertIn("限流", str(ctx.exception))
+
+    def test_static_sources_come_before_official_api(self):
+        """回归测试：官方主站已被限流，不能再排在第一位。
+
+        2026-12-04 的事故根因就是它排第一、第 2 次请求起连续 429，
+        任务在 08:45 截止前一次都没取到数据。
+        """
+        first = news.SOURCES[0]
+        self.assertEqual(first.kind, "static")
+        self.assertIn("60s-static-host", first.url)
+
+        official = [i for i, s in enumerate(news.SOURCES) if "60s-api.viki.moe" in s.url]
+        self.assertTrue(official, "官方主站应作为兜底保留")
+        self.assertGreater(official[0], 0, "官方主站不能排第一位")
+
+    def test_static_source_supports_historical_date(self):
+        """历史补跑依赖静态源按日期取数，API 实例只给最新一期。
+
+        这条守住「静态源必须排在最前」：一旦被挪到 API 之后，
+        `--date` 补跑旧日期会先被 API 的「日期不符」耗尽，静默退化为不可用。
+        """
+        static = [s for s in news.SOURCES if s.kind == "static"]
+        self.assertTrue(static, "必须保留至少一个静态源以支持历史补跑")
+        for s in static:
+            self.assertIn("{date}", s.url, f"静态源 URL 必须含日期占位符：{s.url}")
+
+        first_api = next(
+            (i for i, s in enumerate(news.SOURCES) if s.kind == "api"), len(news.SOURCES)
+        )
+        last_static = max(i for i, s in enumerate(news.SOURCES) if s.kind == "static")
+        self.assertLess(last_static, first_api, "所有静态源都应排在 API 之前")
 
 
 class TestShouldSkip(unittest.TestCase):
