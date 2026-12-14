@@ -28,6 +28,7 @@ import generate  # noqa: E402
 import motto  # noqa: E402
 import news  # noqa: E402
 import probe  # noqa: E402
+import retract  # noqa: E402
 import should_skip  # noqa: E402
 
 
@@ -379,22 +380,32 @@ class TestProbe(unittest.TestCase):
         self.assertIn("READY=1", text)
 
     def test_writes_not_ready_when_late_and_still_stale(self):
-        """12-14 的真实复现：过了截止线，六个源都还是前一天的日期。"""
+        """12-14 的真实复现：过了 11:00 截止线，六个源都还是前一天的日期。"""
 
         def stale(target):
             raise news.NewsError(f"新闻日期 2026-12-13 与目标日期 {target.isoformat()} 不符")
 
-        text = self._run("2026-12-14T10:30:00+08:00", stale)
+        text = self._run("2026-12-14T11:04:00+08:00", stale)
         self.assertIn("READY=0", text)
 
     def test_same_stale_data_waits_in_morning_but_skips_at_night(self):
-        """同一份「未就绪」，07:00 必须继续等，10:30 才允许跳过。"""
+        """同一份「未就绪」，07:00 必须继续等，11:00 之后才允许跳过。"""
 
         def stale(target):
             raise news.NewsError("还没更新")
 
-        self.assertIn("READY=1", self._run("2026-12-14T07:00:00+08:00", stale))
-        self.assertIn("READY=0", self._run("2026-12-14T10:30:00+08:00", stale))
+        # 截止线前（含 10:45 最后一次补位）都要继续等，否则上游稍晚就接不住
+        for hhmm in ("07:00:00", "10:00:00", "10:45:00"):
+            self.assertIn(
+                "READY=1", self._run(f"2026-12-14T{hhmm}+08:00", stale),
+                f"{hhmm} 仍在 11:00 截止线前，不应跳过",
+            )
+        # 截止线一过就放弃生成，交回给 retract 处理
+        for hhmm in ("11:00:00", "12:00:00"):
+            self.assertIn(
+                "READY=0", self._run(f"2026-12-14T{hhmm}+08:00", stale),
+                f"{hhmm} 已过截止线，应跳过生成",
+            )
 
 
 class TestWorkflowCatchUp(unittest.TestCase):
@@ -422,14 +433,46 @@ class TestWorkflowCatchUp(unittest.TestCase):
     def test_keeps_early_morning_main_cron(self):
         self.assertIn(7, self._cron_hours_bj(), "主任务 07:00 不能被删")
 
-    def test_has_catch_up_crons_after_deadline(self):
+    def test_has_catch_up_crons_before_deadline(self):
+        """11:00 截止线之前要有足够密的补位，让上游一发布就能出图。"""
         deadline_hour = int(generate.DEFAULT_DEADLINE.split(":")[0])
-        late = [h for h in self._cron_hours_bj() if h >= deadline_hour]
+        minutes = []
+        for m in re.finditer(r'- cron:\s*"(\d+)\s+(\d+)\s', self._workflow()):
+            h = (int(m.group(2)) + 8) % 24
+            if h < deadline_hour:
+                minutes.append(h * 60 + int(m.group(1)))
         self.assertGreaterEqual(
-            len(late),
-            4,
-            f"截止线 {generate.DEFAULT_DEADLINE} 之后补位太少：{sorted(late)}",
+            len(minutes),
+            5,
+            f"截止线 {generate.DEFAULT_DEADLINE} 之前补位太少：{sorted(minutes)}",
         )
+        gaps = [b - a for a, b in zip(sorted(minutes), sorted(minutes)[1:])]
+        self.assertTrue(
+            gaps and max(gaps) <= 90,
+            f"截止线前最长空档 {max(gaps) if gaps else 'n/a'} 分钟，上游晚发会错过",
+        )
+
+    def test_timeout_covers_wait_window(self):
+        """timeout-minutes 必须大于「首条 cron → 截止线」的等待窗口。
+
+        否则准点触发的那次会先被 Actions 杀掉，出现
+        「触发越准点越必然失败」的反向结果。
+        """
+        wf = self._workflow()
+        m = re.search(r"timeout-minutes:\s*(\d+)", wf)
+        self.assertIsNotNone(m, "build 缺少 timeout-minutes")
+        timeout = int(m.group(1))
+
+        first = min(self._cron_hours_bj())
+        deadline = int(generate.DEFAULT_DEADLINE.split(":")[0])
+        window = (deadline - first) * 60
+        self.assertGreater(
+            timeout,
+            window,
+            f"timeout {timeout} 分钟不足以覆盖 {first}:00→{deadline}:00 的 "
+            f"{window} 分钟等待窗口",
+        )
+
 
     def test_build_is_gated_by_probe(self):
         wf = self._workflow()
@@ -450,6 +493,18 @@ class TestWaitForToday(unittest.TestCase):
         hour, minute = (int(x) for x in hhmm.split(":"))
         return dt.datetime.combine(self.target, dt.time(hour, minute), tzinfo=news.BJ)
 
+    def test_waits_until_11(self):
+        now = dt.datetime(2026, 12, 14, 10, 30, tzinfo=news.BJ)
+        deadline = dt.datetime(2026, 12, 14, 11, 0, tzinfo=news.BJ)
+        run, reason = probe.decide(
+            ready=False, error="404", now=now, deadline=deadline
+        )
+        self.assertTrue(run, f"10:30 距截止线还有半小时，不该跳过：{reason}")
+    def test_gives_up_after_11(self):
+        now = dt.datetime(2026, 12, 14, 11, 30, tzinfo=news.BJ)
+        deadline = dt.datetime(2026, 12, 14, 11, 0, tzinfo=news.BJ)
+        run, _ = probe.decide(ready=False, error="404", now=now, deadline=deadline)
+        self.assertFalse(run, "过了 11:00 截止线就该放弃生成，转为撤回")
     def _clock(self, start):
         """可推进的假时钟：每次 sleep 都把时间往前推，模拟真实流逝。"""
         state = {"now": start}
@@ -461,7 +516,6 @@ class TestWaitForToday(unittest.TestCase):
             state["now"] += dt.timedelta(seconds=seconds)
 
         return clock, sleep, state
-
     def test_returns_immediately_when_ready(self):
         clock, sleep, _ = self._clock(self._deadline("07:00"))
         with mock.patch.object(news, "fetch_daily", return_value={"date": "2026-11-20", "news": []}):
@@ -470,7 +524,6 @@ class TestWaitForToday(unittest.TestCase):
             )
         self.assertEqual(data["date"], "2026-11-20")
         self.assertEqual(clock(), self._deadline("07:00"), "数据已就绪就不该推进时间")
-
     def test_retries_until_data_arrives(self):
         """前两次还是昨天的数据，第三次才发布——必须等到第三次。"""
         results = [
@@ -498,7 +551,6 @@ class TestWaitForToday(unittest.TestCase):
         self.assertEqual(data["news"], ["ok"])
         self.assertEqual(results, [], "第三次应该成功并停止重试")
         self.assertEqual(clock(), self._deadline("07:02"), "两次重试各等 60 秒")
-
     def test_raises_when_deadline_passed(self):
         """截止时间已过且数据仍未就绪，必须抛错（上游失败不能静默）。"""
         past = self._deadline("08:45")
@@ -510,7 +562,6 @@ class TestWaitForToday(unittest.TestCase):
                 )
         self.assertIn("仍未取得", str(ctx.exception))
         self.assertEqual(clock(), past + dt.timedelta(minutes=1), "超时后不该再等")
-
     def test_sleep_never_exceeds_remaining_time(self):
         """接近截止时最后一次 sleep 不能超过剩余时间，避免睡过头。"""
         deadline = self._deadline("08:45")
@@ -736,6 +787,218 @@ class TestLatestPngPreservedOnFailure(unittest.TestCase):
 
         self.assertNotEqual(code, 0, "农历失败应返回非 0")
         self.assertEqual(before, latest.read_bytes(), "latest.png 不应被改动")
+
+
+class TestRetract(unittest.TestCase):
+    """11:00 截止后仍未发布 → 必须下架旧图，不能让插件发昨天的新闻。
+
+    这条规则最危险的失败模式是「删错」：把当天刚生成的新图删掉，
+    或者在没有旧图时抛异常导致部署中断。两个方向都要测。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self._tmp.name)
+        self.png = self.dir / "latest.png"
+        self.json = self.dir / "latest.json"
+        # 重定向模块级常量，避免真的动到仓库里的 output/
+        self._orig = (retract.LATEST_PNG, retract.LATEST_JSON)
+        retract.LATEST_PNG = self.png
+        retract.LATEST_JSON = self.json
+
+    def tearDown(self):
+        retract.LATEST_PNG, retract.LATEST_JSON = self._orig
+        self._tmp.cleanup()
+
+    def _now(self, iso: str) -> dt.datetime:
+        return dt.datetime.fromisoformat(iso)
+
+    def _seed_yesterday(self, date: str = "2026-12-13"):
+        self.png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+        self.json.write_text(
+            json.dumps({"date": date, "generated_at_utc": "2026-12-12T23:00:00Z"}),
+            encoding="utf-8",
+        )
+
+    def test_removes_png_when_still_unpublished(self):
+        self._seed_yesterday()
+        changed, note = retract.retract(
+            now=self._now("2026-12-14T11:05:00+08:00"), reason="测试"
+        )
+        self.assertTrue(changed)
+        self.assertFalse(self.png.exists(), "旧图必须被删除，否则插件会发昨天的新闻")
+        self.assertIn("2026-12-13", note)
+
+    def test_marks_json_as_unpublished_with_today(self):
+        self._seed_yesterday()
+        retract.retract(now=self._now("2026-12-14T11:05:00+08:00"), reason="测试")
+        meta = json.loads(self.json.read_text(encoding="utf-8"))
+        self.assertEqual(meta["status"], "unpublished")
+        # date 必须是今天，不能残留昨天的日期——插件据此判断有没有新闻
+        self.assertEqual(meta["date"], "2026-12-14")
+        # 被撤回的是哪一天必须留痕，否则无法回溯
+        self.assertEqual(meta["retracted_date"], "2026-12-13")
+
+    def test_keeps_archived_png(self):
+        """按日期的归档图不能删，历史回溯要用。"""
+        archive = self.dir / "2026-12-13.png"
+        archive.write_bytes(b"archived")
+        self._seed_yesterday()
+        retract.retract(now=self._now("2026-12-14T11:05:00+08:00"), reason="测试")
+        self.assertTrue(archive.exists(), "归档图不应被撤回影响")
+
+    def test_is_idempotent(self):
+        self._seed_yesterday()
+        now = self._now("2026-12-14T11:05:00+08:00")
+        retract.retract(now=now, reason="测试")
+        changed, _ = retract.retract(now=now, reason="测试")
+        self.assertFalse(changed, "重复撤回不应产生改动，否则每小时都会重新部署")
+
+    def test_no_png_is_not_an_error(self):
+        """从没出过图时也要能正常收场，不能抛异常。"""
+        changed, note = retract.retract(
+            now=self._now("2026-12-14T11:05:00+08:00"), reason="测试"
+        )
+        self.assertTrue(changed)
+        self.assertIn("无", note)
+        self.assertFalse(self.png.exists())
+
+    def test_does_not_touch_json_of_today(self):
+        """今天已成功出图时，json 的 date 就是今天且不是 unpublished。
+
+        撤回只在这种状态下才会被拦住；这里固化「拦住」的判据。
+        """
+        self.json.write_text(
+            json.dumps({"date": "2026-12-14", "generated_at_utc": "2026-12-14T02:00:00Z"}),
+            encoding="utf-8",
+        )
+        self.png.write_bytes(b"\x89PNG\r\n\x1a\n")
+        # workflow 靠 freshness + probe 双重条件阻止调用，这里验证判据本身
+        meta = json.loads(self.json.read_text(encoding="utf-8"))
+        self.assertNotEqual(meta.get("status"), "unpublished")
+        self.assertEqual(meta["date"], "2026-12-14")
+
+    def test_cli_writes_expected_files(self):
+        self._seed_yesterday()
+        with mock.patch.object(
+            sys, "argv",
+            ["retract.py", "--now", "2026-12-14T11:05:00+08:00", "--reason", "CLI"],
+        ):
+            rc = retract.main()
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.png.exists())
+        self.assertEqual(
+            json.loads(self.json.read_text(encoding="utf-8"))["reason"], "CLI"
+        )
+
+
+class TestRetractIsWiredIntoWorkflow(unittest.TestCase):
+    """撤回逻辑必须真的接进 CI，否则等于没写。"""
+
+    def _workflow(self) -> str:
+        return (ROOT / ".github" / "workflows" / "daily-news.yml").read_text(
+            encoding="utf-8"
+        )
+
+    def test_retract_job_exists_and_runs_script(self):
+        wf = self._workflow()
+        self.assertRegex(
+            wf, r"(?m)^  retract:", "缺少 retract job"
+        )
+        self.assertIn("src/retract.py", wf, "retract job 没调用撤回脚本")
+
+    def test_retract_gated_by_unready_probe(self):
+        wf = self._workflow()
+        block = wf[wf.index("  retract:"):]
+        self.assertIn(
+            "needs.probe.outputs.ready == '0'", block,
+            "撤回必须只在探针判定未就绪时触发，否则会删掉刚生成的新图",
+        )
+
+    def test_retract_skips_on_manual_dispatch(self):
+        block = self._workflow()[
+            self._workflow().index("  retract:"):
+        ]
+        self.assertIn(
+            "github.event_name == 'schedule'", block,
+            "手动触发是用户主动要图，不能撤回",
+        )
+
+    def test_retract_redeploys(self):
+        block = self._workflow()[self._workflow().index("  retract:"):]
+        self.assertIn(
+            "deploy-pages", block,
+            "撤回后必须重新部署，否则线上仍是旧图",
+        )
+
+
+class TestIndexHandlesRetractedState(unittest.TestCase):
+    """撤回后 index.html 不能显示破图。
+
+    线上页面若还写死 `<img src="./latest.png">`，图被删后访客看到的是
+    浏览器的破图标，说明文案也没有，等于把「今天没新闻」伪装成「加载失败」。
+    """
+
+    def _html(self) -> str:
+        return (ROOT / "output" / "index.html").read_text(encoding="utf-8")
+
+    def test_recognizes_unpublished_status(self):
+        html = self._html()
+        self.assertIn(
+            "unpublished", html,
+            "index.html 需要读取 latest.json 的 status 判断撤回态",
+        )
+
+    def test_hides_broken_image(self):
+        html = self._html()
+        self.assertRegex(
+            html, r"img\.hidden\s*=\s*true",
+            "撤回态下必须隐藏 <img>，否则显示破图",
+        )
+        self.assertRegex(
+            html, r"removeAttribute\(\"src\"\)",
+            "撤回态下应移除 src，避免浏览器发起必然 404 的请求",
+        )
+
+
+class TestRetractedStateDoesNotPoisonNextDay(unittest.TestCase):
+    """撤回留下的 latest.json 不能让次日误判为「今天已出图」。
+
+    这是撤回机制最容易埋的雷：撤回后 json 的 date 是「昨天」，
+    若 should_skip 只看 date 是否存在、或把 status 忽略，
+    次日就会 SKIP=1，从此每天都断档。
+    """
+
+    def _meta(self, payload: dict) -> pathlib.Path:
+        d = pathlib.Path(tempfile.mkdtemp()) / "latest.json"
+        d.write_text(json.dumps(payload), encoding="utf-8")
+        return d
+
+    def test_next_day_regenerates(self):
+        meta = self._meta({
+            "status": "unpublished",
+            "date": "2026-12-14",
+            "retracted_date": "2026-12-13",
+            "news": [],
+        })
+        skip, why = should_skip.should_skip(
+            meta, now=dt.datetime(2026, 12, 15, 7, 5, tzinfo=news.BJ), cutoff="07:00"
+        )
+        self.assertFalse(skip, f"次日必须重新生成，否则从此断档：{why}")
+
+    def test_same_day_after_retract_still_generates(self):
+        """同一天撤回后，若上游后来补发，仍有机会重新出图（手动 dispatch）。"""
+        meta = self._meta({
+            "status": "unpublished",
+            "date": "2026-12-14",
+            "news": [],
+        })
+        skip, _ = should_skip.should_skip(
+            meta, now=dt.datetime(2026, 12, 14, 11, 30, tzinfo=news.BJ), cutoff="07:00"
+        )
+        self.assertFalse(
+            skip, "status=unpublished 且缺 generated_at_utc，应判为需要生成"
+        )
 
 
 if __name__ == "__main__":

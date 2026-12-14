@@ -21,7 +21,8 @@
 </head>
 <body>
   <h1>每日60秒读懂世界</h1>
-  <img src="./latest.png" alt="每日新闻海报" />
+  <img src="./latest.png" alt="每日新闻海报" id="poster" />
+  <p id="empty" hidden>今天上游尚未发布新闻，暂无海报。</p>
   <p>
     图片直链（可直接喂给插件）：<br />
     <code id="direct"></code>
@@ -29,15 +30,33 @@
   <p id="meta"></p>
   <script>
     // 展示可直接使用的绝对直链，避免用户自己拼
-    document.getElementById("direct").textContent =
-      new URL("./latest.png", location.href).href;
+    const posterUrl = new URL("./latest.png", location.href).href;
+    document.getElementById("direct").textContent = posterUrl;
+
+    const img = document.getElementById("poster");
 
     // 读取当天元信息；失败不影响图片显示
     fetch("./latest.json")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d) document.getElementById("meta").textContent =
-          `${d.solar_year}${d.solar_date} · 农历${d.lunar_date} · ${d.news.length} 条`;
+        if (!d) return;
+
+        // 撤回状态下没有图，改成文字说明，避免浏览器显示破图标
+        if (d.status === "unpublished") {
+          img.hidden = true;
+          img.removeAttribute("src");
+          document.getElementById("empty").hidden = false;
+          document.getElementById("direct").textContent = "（今日无海报）";
+          const last = d.retracted_date ? `上次发布的是 ${d.retracted_date}。` : "";
+          document.getElementById("meta").textContent =
+            `${d.date} 当天上游未发布新闻，海报已下架。${last}`;
+          return;
+        }
+
+        if (d.solar_year) {
+          document.getElementById("meta").textContent =
+            `${d.solar_year}${d.solar_date} · 农历${d.lunar_date} · ${d.news.length} 条`;
+        }
       })
       .catch(() => {});
   </script>

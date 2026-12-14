@@ -35,7 +35,7 @@ import news  # noqa: E402
 
 # 必须与 generate.DEFAULT_DEADLINE 一致，否则补位时机整体错位
 # （tests/test_generate.py 里有断言守护这个一致）。
-DEFAULT_DEADLINE = "10:00"
+DEFAULT_DEADLINE = "11:00"
 
 
 def _deadline_for(target: dt.date, hhmm: str) -> dt.datetime:
