@@ -11,9 +11,23 @@ on:
     # 07:00 那条被丢时，08:00 仍有完整窗口等到数据；08:00 也被丢时，09:30 兜底。
     # concurrency 的 cancel-in-progress: false 保证两条不会并发写同一份产物；
     # 前一条跑完后那条再触发时，数据已就绪，几十秒就结束。
+    #
+    # 为什么截止线（10:00）之后还要有补位（2026-12-14 的教训）：
+    # 前三条都在截止线之前，截止线一过当天就不再有任何运行。12-14 当天
+    # 10:20 时六个数据源全都还停在 12-13 的日期，即上游压根没发；
+    # 而次日 07:00 那条取的是次日的日期，这一天的海报就被整段跳过了。
+    # 所以 10:30 起每 1.5–3 小时补一次。这些补位由 probe job 先判一次，
+    # 上游仍没发就直接跳过重型构建，不会空装 Chromium。
     - cron: "0 23 * * *"   # 北京 07:00，主
     - cron: "0 0 * * *"    # 北京 08:00，主任务被 GitHub 丢弃时补位
     - cron: "30 1 * * *"   # 北京 09:30，晚发兜底（上游近一周已推迟到 08:21–09:34）
+    # —— 10:00 截止线之后的补位：上游晚发时当天仍能出图 ——
+    - cron: "30 2 * * *"   # 北京 10:30
+    - cron: "0 4 * * *"    # 北京 12:00
+    - cron: "0 6 * * *"    # 北京 14:00
+    - cron: "0 9 * * *"    # 北京 17:00
+    - cron: "0 12 * * *"   # 北京 20:00
+    - cron: "0 15 * * *"   # 北京 23:00，当天最后一次机会
   workflow_dispatch:
     inputs:
       wait_until:
@@ -53,9 +67,26 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
 
-  build:
+  # 前置探针：上游当天数据就绪了没有。
+  # 只在上游可能晚发时（截止线已过、且当天还没出图）才有节省意义：
+  # 未就绪就直接跳过 build，省掉 3–5 分钟的字体/依赖/Chromium 安装。
+  # 关键的保守逻辑在 src/probe.py：截止线之前即使未就绪也返回 READY=1，
+  # 因为这些任务本来就是「提前触发 + 任务内等待」，不能因为上游还没发就不跑。
+  probe:
     needs: freshness
     if: needs.freshness.outputs.skip != '1'
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.READY }}
+    steps:
+      - uses: actions/checkout@v4
+      # 只用标准库（urllib），不需要 setup-python / pip，几十秒完成
+      - id: check
+        run: python3 src/probe.py
+
+  build:
+    needs: [freshness, probe]
+    if: needs.freshness.outputs.skip != '1' && needs.probe.outputs.ready == '1'
     runs-on: ubuntu-latest
     # 必须 > 最坏情况总耗时，否则「触发越准点越必然失败」：
     #   等待窗口 07:00 → 10:00 = 180 分钟（准点启动时的最坏值）

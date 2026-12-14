@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,7 @@ import content  # noqa: E402
 import generate  # noqa: E402
 import motto  # noqa: E402
 import news  # noqa: E402
+import probe  # noqa: E402
 import should_skip  # noqa: E402
 
 
@@ -306,6 +308,137 @@ class TestShouldSkip(unittest.TestCase):
             capture_output=True,
         )
         self.assertIn("SKIP=1", out.read_text(encoding="utf-8"))
+
+
+class TestProbe(unittest.TestCase):
+    """补位 cron 的前置探针。
+
+    安全要求只有一条：截止线之前「未就绪」绝不能导致跳过，
+    否则 07:00 / 08:00 / 09:30 三条「提前触发 + 任务内等待」的语义
+    会被悄悄破坏——它们本来就是要等上游的。
+    """
+
+    target = dt.date(2026, 12, 14)
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _at(self, hhmm):
+        hour, minute = (int(x) for x in hhmm.split(":"))
+        return dt.datetime.combine(self.target, dt.time(hour, minute), tzinfo=news.BJ)
+
+    def test_ready_always_builds(self):
+        run, _ = probe.decide(
+            ready=True, error="", now=self._at("23:00"), deadline=self._at("10:00")
+        )
+        self.assertTrue(run)
+
+    def test_not_ready_before_deadline_still_builds(self):
+        run, reason = probe.decide(
+            ready=False, error="404", now=self._at("07:00"), deadline=self._at("10:00")
+        )
+        self.assertTrue(run, "截止线前未就绪必须照常构建并继续等待")
+        self.assertIn("等待", reason)
+
+    def test_not_ready_at_deadline_skips(self):
+        run, reason = probe.decide(
+            ready=False,
+            error="日期不符",
+            now=self._at("10:00"),
+            deadline=self._at("10:00"),
+        )
+        self.assertFalse(run, "截止线已到仍未发布，应跳过重型构建")
+        self.assertIn("跳过", reason)
+
+    def test_not_ready_after_deadline_skips(self):
+        run, reason = probe.decide(
+            ready=False, error="404", now=self._at("10:30"), deadline=self._at("10:00")
+        )
+        self.assertFalse(run, "已过截止线仍未发布应跳过重型构建")
+        self.assertIn("跳过", reason)
+
+    def test_deadline_matches_generate(self):
+        """探针与 generate 的截止线必须一致，否则补位时机整体错位。"""
+        self.assertEqual(probe.DEFAULT_DEADLINE, generate.DEFAULT_DEADLINE)
+
+    def _run(self, now, fetch):
+        out = self.tmp / "gh_output"
+        with mock.patch.object(probe.news, "fetch_daily", fetch):
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}):
+                probe.main(["--now", now])
+        return out.read_text(encoding="utf-8")
+
+    def test_writes_ready_when_upstream_has_today(self):
+        text = self._run(
+            "2026-12-14T09:00:00+08:00",
+            lambda target: {"date": target.isoformat(), "news": [], "source": "static"},
+        )
+        self.assertIn("READY=1", text)
+
+    def test_writes_not_ready_when_late_and_still_stale(self):
+        """12-14 的真实复现：过了截止线，六个源都还是前一天的日期。"""
+
+        def stale(target):
+            raise news.NewsError(f"新闻日期 2026-12-13 与目标日期 {target.isoformat()} 不符")
+
+        text = self._run("2026-12-14T10:30:00+08:00", stale)
+        self.assertIn("READY=0", text)
+
+    def test_same_stale_data_waits_in_morning_but_skips_at_night(self):
+        """同一份「未就绪」，07:00 必须继续等，10:30 才允许跳过。"""
+
+        def stale(target):
+            raise news.NewsError("还没更新")
+
+        self.assertIn("READY=1", self._run("2026-12-14T07:00:00+08:00", stale))
+        self.assertIn("READY=0", self._run("2026-12-14T10:30:00+08:00", stale))
+
+
+class TestWorkflowCatchUp(unittest.TestCase):
+    """10:00 截止线之后必须有补位 cron，否则上游晚发一整天就整段断档。
+
+    2026-12-14 事故：三条 cron 全在截止线前，10:20 时上游仍未发布，
+    当天再没有任何运行；次日 07:00 取的是次日日期，12-14 被跳过。
+    """
+
+    def _workflow(self) -> str:
+        return (ROOT / ".github" / "workflows" / "daily-news.yml").read_text(
+            encoding="utf-8"
+        )
+
+    def _cron_hours_bj(self) -> list[int]:
+        hours = []
+        for m in re.finditer(r'- cron:\s*"\d+\s+(\d+)\s', self._workflow()):
+            hours.append((int(m.group(1)) + 8) % 24)
+        return hours
+
+    def test_crons_are_parsable(self):
+        hours = self._cron_hours_bj()
+        self.assertGreaterEqual(len(hours), 3, f"cron 解析异常：{hours}")
+
+    def test_keeps_early_morning_main_cron(self):
+        self.assertIn(7, self._cron_hours_bj(), "主任务 07:00 不能被删")
+
+    def test_has_catch_up_crons_after_deadline(self):
+        deadline_hour = int(generate.DEFAULT_DEADLINE.split(":")[0])
+        late = [h for h in self._cron_hours_bj() if h >= deadline_hour]
+        self.assertGreaterEqual(
+            len(late),
+            4,
+            f"截止线 {generate.DEFAULT_DEADLINE} 之后补位太少：{sorted(late)}",
+        )
+
+    def test_build_is_gated_by_probe(self):
+        wf = self._workflow()
+        self.assertIn("src/probe.py", wf, "workflow 没调用探针")
+        self.assertRegex(
+            wf,
+            r"if:.*needs\.probe\.outputs\.ready\s*==\s*'1'",
+            "build 必须被探针门控，否则上游没发也会空装 Chromium",
+        )
 
 
 class TestWaitForToday(unittest.TestCase):
