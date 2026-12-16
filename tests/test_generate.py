@@ -176,7 +176,13 @@ class TestFetchFallback(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", fake_urlopen):
             data = news.fetch_daily(self.target)
 
-        self.assertEqual(len(calls), 2, "被限流后应继续尝试下一个源")
+        # 前两次是当天取数：第 1 个源被限流 → 必须换第 2 个源。
+        # 之后还会有一次「前一天正文比对」的请求，不再按总次数断言。
+        first = news.SOURCES[0].url.format(date=self.target.isoformat())
+        second = news.SOURCES[1].url.format(date=self.target.isoformat())
+        self.assertEqual(calls[0], first, "被限流后应继续尝试下一个源")
+        self.assertEqual(calls[1], second)
+        self.assertEqual(data["source"], second)
         self.assertEqual(len(data["news"]), 15)
 
     def test_cloudflare_1015_reported_as_rate_limited(self):
@@ -228,6 +234,99 @@ class TestFetchFallback(unittest.TestCase):
         )
         last_static = max(i for i, s in enumerate(news.SOURCES) if s.kind == "static")
         self.assertLess(last_static, first_api, "所有静态源都应排在 API 之前")
+
+
+class TestDuplicateContentIsUnpublished(unittest.TestCase):
+    """日期字段对了不代表内容真的更新了。
+
+    2026-12-16 实况：上游把 12-15 的 15 条正文原样复制，只改了 date /
+    image / created 三个字段。只看 date 的话会把它当成新一期发出去，
+    所以「与前一天完全相同」必须按未发布处理（用户 12-16 定稿的规则 A）。
+    """
+
+    target = dt.date(2026, 12, 16)
+    prev = dt.date(2026, 12, 15)
+
+    def _day(self, offset: int = 0) -> list[str]:
+        return [
+            f"第{i}条新闻内容，日期偏移{offset}，包含具体数字与主体，长度足以通过校验"
+            for i in range(15)
+        ]
+
+    def _responder(self, texts_by_date: dict[str, list[str]]):
+        """按 URL 里的日期返回对应 payload；未登记的日期视为 404。"""
+
+        def fake_urlopen(request, timeout=0):
+            m = re.search(r"(\d{4}-\d{2}-\d{2})", request.full_url)
+            day = m.group(1) if m else None
+            texts = texts_by_date.get(day)
+            if texts is None:
+                raise OSError(f"404 {day}")
+            return _FakeResponse(
+                {"date": day, "news": texts, "tip": "微语", "link": "https://example.com"}
+            )
+
+        return fake_urlopen
+
+    def test_identical_to_previous_day_is_treated_as_unpublished(self):
+        same = self._day()
+        payloads = {self.target.isoformat(): same, self.prev.isoformat(): same}
+        with mock.patch("urllib.request.urlopen", self._responder(payloads)):
+            with self.assertRaises(news.NewsError) as ctx:
+                news.fetch_daily(self.target)
+        self.assertIn("完全相同", str(ctx.exception))
+
+    def test_distinct_from_previous_day_is_accepted(self):
+        payloads = {
+            self.target.isoformat(): self._day(0),
+            self.prev.isoformat(): self._day(1),
+        }
+        with mock.patch("urllib.request.urlopen", self._responder(payloads)):
+            data = news.fetch_daily(self.target)
+        self.assertEqual(len(data["news"]), 15)
+
+    def test_unavailable_previous_day_does_not_block_publishing(self):
+        """取不到前一天数据 → 无法比对 → 不拦发布（宁可照常出图，不断档）。"""
+        payloads = {self.target.isoformat(): self._day(0)}
+        with mock.patch("urllib.request.urlopen", self._responder(payloads)):
+            data = news.fetch_daily(self.target)
+        self.assertEqual(len(data["news"]), 15)
+
+    def test_previous_day_news_uses_static_sources_only(self):
+        """前一天历史只有静态源拿得到；API 实例只给最新一期，不该被请求。"""
+        seen = []
+
+        def fake_urlopen(request, timeout=0):
+            seen.append(request.full_url)
+            return _FakeResponse(
+                {"date": self.prev.isoformat(), "news": self._day(1), "tip": "", "link": ""}
+            )
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            got = news.previous_day_news(self.target)
+
+        self.assertEqual(got, self._day(1))
+        static_urls = {
+            s.url.format(date=self.prev.isoformat()) for s in news.SOURCES if s.kind == "static"
+        }
+        self.assertTrue(seen and set(seen) <= static_urls, seen)
+
+    def test_probe_treats_duplicate_as_not_ready_after_deadline(self):
+        """过了 11:00 且仍是重复内容 → 探针给 READY=0，把这一天交给撤回。"""
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        try:
+            out = tmp / "gh_output"
+            err = news.NewsError("2026-12-16 的 15 条正文与前一天完全相同，按未发布处理")
+
+            def fetch(target):
+                raise err
+
+            with mock.patch.object(probe.news, "fetch_daily", fetch):
+                with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}):
+                    probe.main(["--now", "2026-12-16T12:05:00+08:00"])
+            self.assertIn("READY=0", out.read_text(encoding="utf-8"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class TestShouldSkip(unittest.TestCase):
@@ -309,6 +408,71 @@ class TestShouldSkip(unittest.TestCase):
             capture_output=True,
         )
         self.assertIn("SKIP=1", out.read_text(encoding="utf-8"))
+
+
+class TestShouldSkipChecksContentIsNotDuplicate(unittest.TestCase):
+    """「今天已出图」不等于「今天这张图有效」。
+
+    2026-12-16 实况：上游只改日期不换正文，07:59 生成的图是 12-15 的旧闻。
+    若 freshness 照常给 SKIP=1，后面的 probe / retract 会被整体挡住，
+    坏图就一直挂在线上——所以已出图之后还要再核一次内容。
+    """
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.meta = self.tmp / "latest.json"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, **fields):
+        base = {
+            "date": "2026-12-16",
+            "generated_at_utc": "2026-12-16T00:00:00+00:00",  # 北京 08:00，晚于 07:00
+            "news": [
+                {"index": i + 1, "text": f"第{i}条新闻正文，长度足够"} for i in range(15)
+            ],
+        }
+        base.update(fields)
+        self.meta.write_text(json.dumps(base, ensure_ascii=False), encoding="utf-8")
+
+    def _run(self, dup: bool) -> str:
+        out = self.tmp / "gh_output"
+        with mock.patch.object(
+            should_skip.news, "is_same_as_previous_day", return_value=dup
+        ):
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}):
+                should_skip.main(
+                    ["--meta", str(self.meta), "--now", "2026-12-16T03:00:00+00:00"]
+                )
+        return out.read_text(encoding="utf-8")
+
+    def test_duplicate_content_cancels_skip(self):
+        self._write()
+        self.assertIn("SKIP=0", self._run(dup=True), "正文是前一天的复制时不能跳过")
+
+    def test_distinct_content_still_skips(self):
+        self._write()
+        self.assertIn("SKIP=1", self._run(dup=False))
+
+    def test_meta_without_news_is_not_judged_stale(self):
+        """旧格式快照（没有 news）不能因为比对失败被误判成重复。"""
+        self._write(news=[])
+        stale, _ = should_skip.published_content_is_stale(
+            self.meta, now=dt.datetime(2026, 12, 16, 11, 0, tzinfo=should_skip.BJ)
+        )
+        self.assertFalse(stale)
+
+    def test_reports_stale_when_same_as_previous_day(self):
+        self._write()
+        with mock.patch.object(
+            should_skip.news, "is_same_as_previous_day", return_value=True
+        ):
+            stale, why = should_skip.published_content_is_stale(
+                self.meta, now=dt.datetime(2026, 12, 16, 11, 0, tzinfo=should_skip.BJ)
+            )
+        self.assertTrue(stale)
+        self.assertIn("只改了日期", why)
 
 
 class TestProbe(unittest.TestCase):

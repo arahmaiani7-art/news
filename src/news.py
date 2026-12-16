@@ -30,7 +30,7 @@ import datetime as dt
 import json
 import time
 import urllib.request
-from typing import NamedTuple
+from typing import NamedTuple, Sequence
 
 NEWS_COUNT = 15
 
@@ -125,13 +125,20 @@ def _looks_blocked(text: str) -> bool:
     return any(marker.lower() in lowered for marker in _BLOCKED_MARKERS)
 
 
-def fetch_daily(target: dt.date, timeout: int = 20) -> dict:
-    """返回接口 data（含 news / tip / date / link 等），失败自动换下一个源。
+def _fetch_one(
+    target: dt.date,
+    timeout: int = 20,
+    *,
+    kinds: tuple[str, ...] | None = None,
+) -> dict:
+    """按 SOURCES 顺序取回并校验 target 当天数据，失败自动换下一个源。
 
-    `source` 记录实际命中的完整 URL（静态源已代入日期），便于排查。
+    `kinds` 可限定只用某类源（如只走 static 取历史）；None 表示全部。
     """
     errors: list[str] = []
     for source in SOURCES:
+        if kinds is not None and source.kind not in kinds:
+            continue
         url = (
             source.url.format(date=target.isoformat())
             if source.kind == "static"
@@ -152,6 +159,51 @@ def fetch_daily(target: dt.date, timeout: int = 20) -> dict:
             errors.append(f"{source.kind} {url}: {type(exc).__name__}: {exc}")
 
     raise NewsError("所有新闻接口均失败：" + "; ".join(errors))
+
+
+def previous_day_news(target: dt.date, timeout: int = 20) -> list[str] | None:
+    """取 target 前一天的 15 条正文，用于识别「只改日期、不换内容」的上游故障。
+
+    只走静态源：API 实例只给最新一期，按日期取历史的能力只有静态仓库有。
+    取不到返回 None——无法比对时不拦发布（宁可照常出图，也不能因为比对失败断档）。
+    """
+    try:
+        previous = _fetch_one(target - dt.timedelta(days=1), timeout, kinds=("static",))
+    except NewsError:
+        return None
+    return list(previous["news"])
+
+
+def is_same_as_previous_day(
+    target: dt.date, texts: Sequence[str], timeout: int = 20
+) -> bool:
+    """今天的 15 条正文与前一天完全一致 → 上游复用了旧内容，视为未发布。
+
+    2026-12-16 实况：上游把 12-15 的 15 条原样复制、只改了 date /
+    image / created 三个字段，正文一字未变。只看 date 会把它当成新一期。
+    """
+    previous = previous_day_news(target, timeout=timeout)
+    if previous is None:
+        return False
+    return [text.strip() for text in texts] == previous
+
+
+def fetch_daily(target: dt.date, timeout: int = 20) -> dict:
+    """返回接口 data（含 news / tip / date / link 等），失败自动换下一个源。
+
+    `source` 记录实际命中的完整 URL（静态源已代入日期），便于排查。
+
+    日期字段对了不代表内容真的更新了：上游故障时会把前一天的正文原样搬过来、
+    只改日期（2026-12-16 实际发生）。所以这里再跟前一天真正文比一次，完全
+    相同就抛错当作「还没发布」——交给 wait_for_today 继续等，到点后走撤回。
+    """
+    daily = _fetch_one(target, timeout)
+    if is_same_as_previous_day(target, daily["news"], timeout=timeout):
+        raise NewsError(
+            f"{target.isoformat()} 的 {NEWS_COUNT} 条正文与前一天完全相同"
+            "（上游疑似只改了日期、未更新内容），按未发布处理"
+        )
+    return daily
 
 
 def fetch_news(target: dt.date, timeout: int = 20) -> list[str]:

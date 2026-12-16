@@ -22,6 +22,10 @@ import os
 import pathlib
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import news  # noqa: E402
+
 BJ = dt.timezone(dt.timedelta(hours=8))
 
 
@@ -75,6 +79,42 @@ def should_skip(
     )
 
 
+def published_content_is_stale(
+    meta_path: pathlib.Path, *, now: dt.datetime, timeout: int = 20
+) -> tuple[bool, str]:
+    """今天这张已生成的图，正文是否其实是前一天的（上游只改日期）？
+
+    2026-12-16 实际发生：上游把 12-15 的 15 条正文原样复制，只改了 date 字段。
+    这类「日期对、内容旧」的图若被 should_skip 当成「今天已出图」而 SKIP=1，
+    后面的探针与撤回会被整体挡住，坏图就一直挂在线上。所以已出图之后
+    再核一次内容：与前一天完全相同 → 不算已出图，交回给 probe 去撤回。
+
+    只在能明确判定「完全相同」时才返回 True。读不到快照、条数不对、
+    取不到前一天数据等不确定情况一律返回 False——不能因为比对失败把好图判成坏的。
+    """
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return False, f"读不到 {meta_path.name}（{exc}），不判定为重复"
+
+    texts = []
+    for item in meta.get("news") or []:
+        text = item.get("text") if isinstance(item, dict) else item
+        if isinstance(text, str):
+            texts.append(text.strip())
+    if len(texts) != news.NEWS_COUNT:
+        return False, f"快照里 news 条数是 {len(texts)}，不做重复判断"
+
+    today = now.astimezone(BJ).date()
+    if news.is_same_as_previous_day(today, texts, timeout=timeout):
+        return (
+            True,
+            f"{today.isoformat()} 的正文与前一天完全相同（上游只改了日期），"
+            "不算今天已出图，交回探针重新判定",
+        )
+    return False, "正文与前一天不同"
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="判断今日海报是否已生成，用于跳过冗余构建")
     p.add_argument("--meta", default="output/latest.json", help="latest.json 路径")
@@ -93,6 +133,14 @@ def main(argv: list[str] | None = None) -> int:
     skip, reason = should_skip(
         pathlib.Path(args.meta), now=now, cutoff=args.cutoff
     )
+
+    # 「今天已出图」不等于「今天这张图有效」：上游只改日期不换内容时，
+    # 若照常 SKIP=1，探针与撤回会被整体挡住，坏图就一直挂在线上。
+    if skip:
+        stale, why = published_content_is_stale(pathlib.Path(args.meta), now=now)
+        if stale:
+            skip, reason = False, why
+
     print(reason)
 
     # 在 GitHub Actions 里写入 step output；本地运行只打印，方便手动核对
