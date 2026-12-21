@@ -1,81 +1,81 @@
 {
-  "date": "2026-12-20",
-  "generated_at_utc": "2026-12-19T23:14:29+00:00",
+  "date": "2026-12-21",
+  "generated_at_utc": "2026-12-21T00:12:47+00:00",
   "width": 375,
-  "height": 1162,
+  "height": 1182,
   "scale": 3,
   "pixel_width": 1125,
-  "pixel_height": 3486,
-  "lunar_date": "十月十二",
+  "pixel_height": 3546,
+  "lunar_date": "十月十三",
   "lunar_month": "十月",
-  "weekday_cn": "星期日",
-  "weekday_en": "SUNDAY",
+  "weekday_cn": "星期一",
+  "weekday_en": "MONDAY",
   "solar_year": "2026年",
-  "solar_date": "12月20日",
-  "source": "https://raw.githubusercontent.com/vikiboss/60s-static-host/main/static/60s/2026-12-20.json",
-  "source_link": "http://mp.weixin.qq.com/s?__biz=).concat(res && res.biz || ''));\n            if (res && res.err_msg && res.err_msg.indexOf('ok') > -1) {\n              var bizMap = getBizMap();\n              bizMap[bizType] = res.biz;\n              resolve(res.biz);\n              getBizLS.set(&mid=mmbizwap:Monitor&idx=.concat(articleField(meta.idx, window.idx)), &sn=",
-  "header_motto": "想法不值钱，落地才值钱。",
-  "tip": "别总说时间还早，看看镜子里的自己，青春经不起几次折腾，请立刻出发",
+  "solar_date": "12月21日",
+  "source": "https://raw.githubusercontent.com/vikiboss/60s-static-host/main/static/60s/2026-12-21.json",
+  "source_link": "http://mp.weixin.qq.com/s?__biz=MzkyNDE4NDQ0Nw==&mid=2247499174&idx=1&sn=e8498664bcb89ab953586db390b1b3ed",
+  "header_motto": "把手伸出去，才可能被拉住。",
+  "tip": "别在最该吃苦的年纪选择安逸，现在的放纵，都是未来打向自己的耳光",
   "news": [
     {
       "index": 1,
-      "text": "南方大范围雨雪开始减弱，20 日至 21 日多地气温将创今年下半年来新低，之后将明显回升"
+      "text": "中央气象台：近期中东部地区低温雨雪冰冻过程为近两年最强，14 个站点最低气温跌破 12 月极值"
     },
     {
       "index": 2,
-      "text": "国家能源局：光伏今年内已成装机第一大电源，预计年底将达 13.8 亿千瓦"
+      "text": "2026 电影贺岁档票房已突破 13 亿元，观影人次超过 3000 万、放映场次超 900 万场"
     },
     {
       "index": 3,
-      "text": "多数 985 高校已出现本研倒挂现象，研究生 8 年扩招超 70%"
+      "text": "央视解答 “充电宝新规”：过渡期内乘坐境内航班仍可正常随身携带"
     },
     {
       "index": 4,
-      "text": "多家企业推行每周 4.5 天工作制，多地鼓励休一周休 2.5 天"
+      "text": "保险车型分级制度征求意见：新能源车上市须经碰撞试验进行分级"
     },
     {
       "index": 5,
-      "text": "空中 Wi-Fi 免费使用：国产大飞机新开沪澳航线，全球首架空地互联版 C919 执飞首航"
+      "text": "中国社科院：基准情形下 2027 年我国 GDP 增速约为 4.5%~4.6%"
     },
     {
       "index": 6,
-      "text": "再也不能用鸭肉串冒充羊肉串了：市场监管总局发布新方法，可准确检出猪鸭鸡成分含量"
+      "text": "700 项重要国家标准发布，涉及高新技术、产业发展、安全生产、百姓生活等领域"
     },
     {
       "index": 7,
-      "text": "前 11 月证券交易印花税收入 2675 亿元，同比增长 44.2%，距 2022 年峰值 2759 亿元仅差 84 亿元"
+      "text": "黑龙江提级调查濒死病猪问题：已对 60 人采取刑事强制措施"
     },
     {
       "index": 8,
-      "text": "国内金饰克价跌至 1106 元，较年内高点跌去 607 元"
+      "text": "多地乡村理发店因招牌有 “东尼”“标榜” 字样，被英国公司起诉，一小学文化老板自学法律胜诉"
     },
     {
       "index": 9,
-      "text": "我国刷新超导温度纪录，从零下 269℃ 到逼近 0℃，人类探索了 115 年"
+      "text": "澳门回归祖国 27 周年，中式队列步操首次亮相纪念日升旗仪式"
     },
     {
       "index": 10,
-      "text": "世界人工智能合作组织进入实体化运行新阶段，总部设在中国上海，目前有 38 个创始成员国"
+      "text": "2026 年马来西亚年度汉字揭晓，“霾” 字高居榜首，智、压、选、油紧随其后"
     },
     {
       "index": 11,
-      "text": "OpenAI 内部报告称：AI 搞科研开始 “自作主张”，约一半关键操作根本不告诉人类"
+      "text": "SpaceX 有望明年 1 月首次从佛州发射星舰，已完成超级重型助推器推进剂加注"
     },
     {
       "index": 12,
-      "text": "最新民调：特朗普在 MAGA 中支持率高达 92%，但近三分之二的忠实支持者认为他对俄 “过于宽容”"
+      "text": "继黎曼猜想后，OpenAI 宣称证明 BSD 秩猜想，千禧年 7 大难题 AI 或已拿下 5 个"
     },
     {
       "index": 13,
-      "text": "美国科技巨头让 AI “读书”：计划扫描 2000 万册书，整仓采购旧书，把书脊切掉放进扫描仪"
+      "text": "美国家庭为 AI 付费占比年内翻倍，其中超过三分之二的付费家庭正在使用 ChatGPT"
     },
     {
       "index": 14,
-      "text": "日本拟将 65 至 74 岁人群改称 “持续活跃一代”，旨在让人们以更积极的态度看待高龄期"
+      "text": "英国 “无烟世代” 新规明年上路，2009 年 1 月 1 日及之后出生的英国人终身禁购烟草"
     },
     {
       "index": 15,
-      "text": "美国同意扩大关税退款范围，小型进口商有望获得最高达 300 亿美元的关税退款"
+      "text": "国际奥委会明确：从 2028 年洛杉矶奥运会起，将通过基因筛查确定性别，跨性别女性不可参加女子组比赛"
     }
   ]
 }
